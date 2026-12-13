@@ -1,0 +1,1 @@
+# ziadne pravidla
