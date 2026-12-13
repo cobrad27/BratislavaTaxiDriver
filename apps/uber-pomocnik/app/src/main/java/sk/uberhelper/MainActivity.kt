@@ -2,210 +2,172 @@ package sk.uberhelper
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
+import android.graphics.Typeface
 import android.os.Bundle
 import android.provider.Settings
-import android.text.Editable
-import android.text.TextWatcher
+import android.view.View
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import com.google.android.material.slider.Slider
-import sk.uberhelper.databinding.ActivityMainBinding
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var b: ActivityMainBinding
-    private var loading = false
+    private lateinit var status: TextView
+    private lateinit var logView: TextView
+    private lateinit var odLabel: TextView
+    private lateinit var doLabel: TextView
+    private lateinit var testIn: EditText
+    private lateinit var testOut: TextView
+    private var cfg = Config()
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        b = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(b.root)
+        cfg = Prefs.load(this)
 
-        b.btnAccessibility.setOnClickListener {
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            } catch (_: Throwable) {
-                toast("Nepodarilo sa otvoriť nastavenia")
-            }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(32))
+        }
+        fun add(v: View) = col.addView(v)
+        fun title(t: String) = add(TextView(this).apply {
+            text = t; textSize = 13f; setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(18), 0, dp(4))
+        })
+        fun btn(t: String, f: () -> Unit) = add(Button(this).apply { text = t; setOnClickListener { f() } })
+
+        add(TextView(this).apply {
+            text = "Uber pomocník ${BuildConfig.VERSION_NAME}"
+            textSize = 22f; setTypeface(typeface, Typeface.BOLD)
+        })
+        add(TextView(this).apply {
+            text = "Pri ponuke prečíta kartu a povie BER alebo NECHAJ. X ťukneš sám."
+            setPadding(0, dp(4), 0, 0)
+        })
+        status = TextView(this).apply { setPadding(0, dp(8), 0, 0); textSize = 15f }
+        add(status)
+        btn("Otvoriť nastavenia prístupnosti") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
-        b.btnTest.setOnClickListener { runTest() }
-        b.btnClearLog.setOnClickListener {
-            LogBus.clear()
-            b.log.text = ""
+        add(SwitchCompat(this).apply {
+            text = "Zapnuté"; isChecked = cfg.enabled
+            setOnCheckedChangeListener { _, b -> save(cfg.copy(enabled = b)) }
+        })
+
+        title("PLATBA")
+        val rg = RadioGroup(this)
+        Payment.values().forEachIndexed { i, p ->
+            rg.addView(RadioButton(this).apply {
+                id = 1000 + i; text = p.label; isChecked = cfg.payment == p
+            })
         }
-        b.btnCopyLog.setOnClickListener {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("log", LogBus.dump()))
+        rg.setOnCheckedChangeListener { _, id -> save(cfg.copy(payment = Payment.values()[id - 1000])) }
+        add(rg)
+
+        title("DOJAZD K ZÁKAZNÍKOVI")
+        odLabel = TextView(this); add(odLabel)
+        add(Slider(this).apply {
+            valueFrom = 0f; valueTo = 20f; stepSize = 0.5f
+            value = cfg.pickupMinKm.coerceIn(0f, 20f)
+            addOnChangeListener { _, v, _ -> save(cfg.copy(pickupMinKm = Prefs.half(v))) }
+        })
+        doLabel = TextView(this); add(doLabel)
+        add(Slider(this).apply {
+            valueFrom = 0f; valueTo = 30f; stepSize = 0.5f
+            value = cfg.pickupMaxKm.coerceIn(0f, 30f)
+            addOnChangeListener { _, v, _ -> save(cfg.copy(pickupMaxKm = Prefs.half(v))) }
+        })
+
+        title("HLAS A PREKRYTIE")
+        add(SwitchCompat(this).apply {
+            text = "Hovoriť BER / NECHAJ"; isChecked = cfg.speak
+            setOnCheckedChangeListener { _, b -> save(cfg.copy(speak = b)) }
+        })
+        add(SwitchCompat(this).apply {
+            text = "Hovoriť aj km, platbu a dôvod"; isChecked = cfg.speakDetails
+            setOnCheckedChangeListener { _, b -> save(cfg.copy(speakDetails = b)) }
+        })
+        add(SwitchCompat(this).apply {
+            text = "Farebný pruh na obrazovke"; isChecked = cfg.showOverlay
+            setOnCheckedChangeListener { _, b -> save(cfg.copy(showOverlay = b)) }
+        })
+        btn("Vyskúšať hlas") {
+            UberWatchService.instance?.say("Ber. 2 celá 5 kilometra. karta.") ?: toast("Služba nie je zapnutá")
+        }
+
+        title("TEST")
+        btn("Skenovať obrazovku o 5 s (otvor screenshot ponuky)") {
+            UberWatchService.instance?.manualScan(5000L) ?: toast("Služba nie je zapnutá")
+        }
+        testIn = EditText(this).apply {
+            hint = "Riadky textu z ponuky, každý na nový riadok"; minLines = 4
+        }
+        add(testIn)
+        btn("Vyhodnotiť text") { evaluate() }
+        testOut = TextView(this).apply { typeface = Typeface.MONOSPACE }
+        add(testOut)
+
+        title("LOG")
+        btn("Kopírovať log") {
+            (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                .setPrimaryClip(ClipData.newPlainText("log", LogBus.dump()))
             toast("Skopírované")
         }
+        btn("Vymazať log") { LogBus.clear(); logView.text = "" }
+        logView = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 11f }
+        add(logView)
 
-        bindAll()
-        LogBus.listener = { refreshLog() }
+        setContentView(ScrollView(this).apply { addView(col) })
+        labels()
     }
 
     override fun onResume() {
         super.onResume()
-        load()
-        refreshStatus()
-        refreshLog()
+        status.text = if (UberWatchService.running) "● Služba beží" else
+            "○ Služba nebeží – zapni „Uber pomocník“ v nastaveniach prístupnosti"
+        logView.text = LogBus.dump()
+        LogBus.listener = { line -> logView.append(line + "\n") }
     }
 
-    override fun onDestroy() {
+    override fun onPause() {
         LogBus.listener = null
-        super.onDestroy()
+        super.onPause()
     }
 
-    private fun serviceEnabledInSettings(): Boolean {
-        val flat = Settings.Secure.getString(
-            contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        val me = "$packageName/${UberWatchService::class.java.name}"
-        val meShort = "$packageName/.${UberWatchService::class.java.simpleName}"
-        return flat.split(':').any { it.equals(me, true) || it.equals(meShort, true) }
-    }
-
-    private fun refreshStatus() {
-        val granted = serviceEnabledInSettings()
-        val live = UberWatchService.running
-        val c = Prefs.load(this)
-        b.status.text = buildString {
-            append(if (granted) "✓ Prístupnosť povolená" else "✗ Prístupnosť NEPOVOLENÁ – zapni nižšie")
-            append("\n")
-            append(if (live) "✓ Služba beží" else "✗ Služba nebeží")
-            append("\n")
-            append(if (c.enabled) "✓ Filter zapnutý" else "✗ Filter vypnutý")
-            if (c.dryRun) append("  ·  režim nasucho")
-        }
-    }
-
-    private fun refreshLog() {
-        b.log.text = LogBus.dump()
-    }
-
-    private fun load() {
-        loading = true
-        val c = Prefs.load(this)
-
-        b.swEnabled.isChecked = c.enabled
-        b.swDryRun.isChecked = c.dryRun
-        b.swOverlay.isChecked = c.showOverlay
-        b.swCash.isChecked = c.declineCash
-        b.swUnknown.isChecked = c.declineOnUnknown
-        b.swRequireAccept.isChecked = c.requireAcceptButton
-        b.swBack.isChecked = c.allowBackFallback
-
-        setSlider(b.sPickupMin, c.pickupMinKm)
-        setSlider(b.sPickupMax, c.pickupMaxKm)
-        setSlider(b.sTripMin, c.tripMinKm)
-        setSlider(b.sTripMax, c.tripMaxKm)
-        setSlider(b.sFare, c.minFareEur)
-        setSlider(b.sConfirm, c.confirmReads.toFloat())
-        setSlider(b.sTapMs, c.tapDurationMs.toFloat())
-
-        if (b.etPackages.text.isNullOrEmpty()) b.etPackages.setText(c.targetPackages)
-        if (b.etAccept.text.isNullOrEmpty()) b.etAccept.setText(c.acceptKeywords)
-        if (b.etClose.text.isNullOrEmpty()) b.etClose.setText(c.closeKeywords)
-
-        loading = false
-        refreshLabels()
-    }
-
-    private fun setSlider(s: Slider, v: Float) {
-        val step = s.stepSize
-        var x = v.coerceIn(s.valueFrom, s.valueTo)
-        if (step > 0f) x = Math.round(x / step) * step
-        s.value = x.coerceIn(s.valueFrom, s.valueTo)
-    }
-
-    private fun current(): Config = Config(
-        enabled = b.swEnabled.isChecked,
-        dryRun = b.swDryRun.isChecked,
-        showOverlay = b.swOverlay.isChecked,
-        pickupMinKm = b.sPickupMin.value,
-        pickupMaxKm = b.sPickupMax.value,
-        tripMinKm = b.sTripMin.value,
-        tripMaxKm = b.sTripMax.value,
-        minFareEur = b.sFare.value,
-        declineCash = b.swCash.isChecked,
-        declineOnUnknown = b.swUnknown.isChecked,
-        confirmReads = b.sConfirm.value.toInt(),
-        requireAcceptButton = b.swRequireAccept.isChecked,
-        allowBackFallback = b.swBack.isChecked,
-        tapDurationMs = b.sTapMs.value.toLong(),
-        targetPackages = b.etPackages.text?.toString().orEmpty().ifBlank { Config().targetPackages },
-        acceptKeywords = b.etAccept.text?.toString().orEmpty().ifBlank { Config().acceptKeywords },
-        closeKeywords = b.etClose.text?.toString().orEmpty().ifBlank { Config().closeKeywords }
-    )
-
-    private fun save() {
-        if (loading) return
-        Prefs.save(this, current())
+    private fun save(c: Config) {
+        cfg = c
+        Prefs.save(this, c)
+        labels()
         UberWatchService.instance?.reloadConfig()
-        refreshLabels()
-        refreshStatus()
     }
 
-    private fun bindAll() {
-        val switches = listOf(
-            b.swEnabled, b.swDryRun, b.swOverlay, b.swCash,
-            b.swUnknown, b.swRequireAccept, b.swBack
-        )
-        switches.forEach { sw -> sw.setOnCheckedChangeListener { _, _ -> save() } }
-
-        val sliders = listOf(
-            b.sPickupMin, b.sPickupMax, b.sTripMin,
-            b.sTripMax, b.sFare, b.sConfirm, b.sTapMs
-        )
-        sliders.forEach { s -> s.addOnChangeListener { _, _, fromUser -> if (fromUser) save() } }
-
-        val watcher = object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, a: Int, c: Int, d: Int) {}
-            override fun onTextChanged(s: CharSequence?, a: Int, c: Int, d: Int) {}
-            override fun afterTextChanged(s: Editable?) = save()
-        }
-        b.etPackages.addTextChangedListener(watcher)
-        b.etAccept.addTextChangedListener(watcher)
-        b.etClose.addTextChangedListener(watcher)
+    private fun labels() {
+        odLabel.text = "Od: " + if (cfg.pickupMinKm > 0f) OfferParser.kmTxt(cfg.pickupMinKm.toDouble()) else "bez limitu"
+        doLabel.text = "Do: " + if (cfg.pickupMaxKm > 0f) OfferParser.kmTxt(cfg.pickupMaxKm.toDouble()) else "bez limitu"
     }
 
-    private fun refreshLabels() {
-        lbl(b.lblSPickupMin, "Minimum dojazdu", b.sPickupMin.value, "km")
-        lbl(b.lblSPickupMax, "Maximum dojazdu", b.sPickupMax.value, "km")
-        lbl(b.lblSTripMin, "Minimum dĺžky jazdy", b.sTripMin.value, "km")
-        lbl(b.lblSTripMax, "Maximum dĺžky jazdy", b.sTripMax.value, "km")
-        lbl(b.lblSFare, "Minimálna cena", b.sFare.value, "€")
-        b.lblSConfirm.text = "Zhodné čítania pred klikom: ${b.sConfirm.value.toInt()}"
-        b.lblSTapMs.text = "Dĺžka dotyku: ${b.sTapMs.value.toInt()} ms"
-    }
-
-    private fun lbl(tv: TextView, name: String, v: Float, unit: String) {
-        tv.text = if (v <= 0f) "$name: vypnuté"
-        else String.format("%s: %.1f %s", name, v, unit)
-    }
-
-    private fun runTest() {
-        val c = current()
-        val lines = b.etTest.text?.toString().orEmpty()
-            .split('\n').map { it.trim() }.filter { it.isNotEmpty() }
-        if (lines.isEmpty()) {
-            b.testResult.text = "Vlož aspoň jeden riadok."
-            return
-        }
-        val o = OfferParser.parse(lines, c.acceptList())
-        val d = OfferParser.decide(o, c)
-        b.testResult.text = buildString {
-            append("dojazd   : ").append(o.pickupKm?.let { OfferParser.km(it) } ?: "?").append('\n')
-            append("jazda    : ").append(o.tripKm?.let { OfferParser.km(it) } ?: "?").append('\n')
-            append("cena     : ").append(o.fareEur?.let { OfferParser.eur(it) } ?: "?").append('\n')
-            append("hotovosť : ").append(if (o.cashOnly) "áno" else "nie").append('\n')
-            append("Prijať   : ").append(if (o.hasAcceptButton) "nájdené" else "nenájdené").append('\n')
-            append("všetky km: ").append(o.allKm.joinToString { OfferParser.km(it) }).append('\n')
-            append("-----\n")
-            append(d.action.name).append(" – ").append(d.reason)
+    private fun evaluate() {
+        val o = OfferParser.parse(testIn.text.lines())
+        val d = OfferParser.decide(o, cfg)
+        testOut.text = buildString {
+            append("ponuka   : ").append(if (o.isOffer) "áno" else "nie").append('\n')
+            append("dojazd   : ").append(o.pickupKm?.let { OfferParser.kmTxt(it) } ?: "?").append('\n')
+            append("platba   : ").append(if (o.cash) "hotovosť" else "karta").append('\n')
+            append("tlačidlo : ").append(o.button ?: "?").append('\n')
+            append("-----\n").append(d.verdict.name).append(" – ").append(d.reason).append('\n')
+            if (d.verdict == OfferParser.Verdict.TAKE || d.verdict == OfferParser.Verdict.SKIP)
+                append("hlas: ").append(OfferParser.speech(o, d, cfg.speakDetails))
         }
     }
 
