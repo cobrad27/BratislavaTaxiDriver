@@ -1,56 +1,55 @@
 package sk.uberhelper
 
+import java.util.Locale
+
 /**
- * Cista logika bez Android zavislosti - da sa testovat na JVM.
- * Vstup: riadky textu vycitane zo stromu pristupnosti Uber Driver.
+ * Cista logika bez Android zavislosti – testuje sa na JVM.
+ * Vstup: riadky textu z OCR obrazovky.
+ *
+ * Karta ponuky Uber Driver (SK), podla realnych screenshotov:
+ *   UberX / UberX Priority / Exkluzívne
+ *   Ešte 13 min.
+ *   Platba v hotovosti        <- len ked je jazda za hotovost
+ *   ★ 4,90
+ *   Vzdialenosť: 8.6 km       <- dojazd k zakaznikovi
+ *   3,05 € navyše (odhad pred SF)
+ *   Zhoda / Prijať
+ * Ked chip "Platba v hotovosti" chyba, platba je kartou/v appke.
  */
 object OfferParser {
 
     private const val EPS = 0.001
 
-    private val DIST_RE = Regex(
-        """(\d{1,4}(?:[.,]\d{1,2})?)\s*(km|m|mi)(?![a-zA-Zà-ſ])""",
-        RegexOption.IGNORE_CASE
-    )
+    private val ETA_RE = Regex("""\beste\s*(\d{1,3})\s*min""")
+    private val DIST_RE = Regex("""(\d{1,3}(?:[.,]\d{1,2})?)\s*(km|m)\b""")
+    private val EUR_RE = Regex("""(\d{1,3}[.,]\d{2})\s*€""")
+    private val RATING_RE = Regex("""^[★*☆\s]*([1-5][.,]\d{2})$""")
+    private val PRODUCT_RE = Regex("""^(uber\s*\w+(\s+\w+)?)$""", RegexOption.IGNORE_CASE)
 
-    private val FARE_RE = Regex(
-        """(?:€\s*(\d{1,4}(?:[.,]\d{1,2})?))|(?:(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:€|eur\b))""",
-        RegexOption.IGNORE_CASE
-    )
-
-    private val PICKUP_LABELS = listOf(
-        "od vas", "od teba", "daleko", "away", "vyzdvihnut", "nastup",
-        "pickup", "dojazd", "prichod", "k zakaznik", "odtialto"
-    )
-    private val TRIP_LABELS = listOf(
-        "jazda", "jazdy", "cesta", "cesty", "trip", "vystup", "dropoff",
-        "cielov", "celkom", "dlzka"
-    )
-    private val CASH_LABELS = listOf("hotovos", "cash", "bar")
+    private val BUTTONS = setOf("zhoda", "prijat", "accept", "prijmout")
 
     data class Offer(
-        val lines: List<String>,
-        val allKm: List<Double>,
+        val isOffer: Boolean,
+        val product: String?,
+        val etaMin: Int?,
         val pickupKm: Double?,
-        val tripKm: Double?,
-        val fareEur: Double?,
-        val cashOnly: Boolean,
-        val hasAcceptButton: Boolean
+        val cash: Boolean,
+        val rating: Double?,
+        val surchargeEur: Double?,
+        val button: String?
     ) {
+        /** Na porovnanie dvoch citani tej istej karty. */
         fun signature(): String =
-            "${fmt(pickupKm)}|${fmt(tripKm)}|${fmt(fareEur)}|$cashOnly|${allKm.size}"
-
-        private fun fmt(d: Double?) = d?.let { String.format("%.2f", it) } ?: "?"
+            "${pickupKm?.let { String.format(Locale.US, "%.1f", it) } ?: "?"}|$cash"
     }
 
-    enum class Action { WAIT, KEEP, DECLINE }
+    enum class Verdict { NONE, WAIT, TAKE, SKIP }
 
-    data class Decision(val action: Action, val reason: String)
+    data class Decision(val verdict: Verdict, val reason: String)
 
-    /** Odstrani diakritiku a zmensi - aby "daleko" sedelo aj s makcenom. */
     fun norm(s: String): String {
         val sb = StringBuilder(s.length)
-        for (c in s.lowercase()) {
+        for (c in s.lowercase(Locale.ROOT)) {
             sb.append(
                 when (c) {
                     'á', 'ä', 'à', 'â' -> 'a'
@@ -74,111 +73,95 @@ object OfferParser {
         return sb.toString()
     }
 
-    private fun toKm(value: String, unit: String): Double? {
-        val v = value.replace(',', '.').toDoubleOrNull() ?: return null
-        return when (unit.lowercase()) {
-            "km" -> v
-            "m" -> v / 1000.0
-            "mi" -> v * 1.609344
-            else -> null
-        }
+    private fun num(s: String) = s.replace(',', '.').toDoubleOrNull()
+
+    private fun km(value: String, unit: String): Double? {
+        val v = num(value) ?: return null
+        return if (unit == "m") v / 1000.0 else v
     }
 
-    private data class Hit(val km: Double, val pickupLabel: Boolean, val tripLabel: Boolean)
-
-    fun parse(lines: List<String>, acceptKeywords: List<String>): Offer {
-        val hits = mutableListOf<Hit>()
-        var fare: Double? = null
+    fun parse(lines: List<String>): Offer {
+        var product: String? = null
+        var eta: Int? = null
+        var dist: Double? = null
         var cash = false
-        var accept = false
+        var rating: Double? = null
+        var surcharge: Double? = null
+        var button: String? = null
 
-        val accepts = acceptKeywords.map { norm(it).trim() }.filter { it.isNotEmpty() }
-
-        for (raw in lines) {
-            val line = raw.trim()
-            if (line.isEmpty()) continue
+        val clean = lines.map { it.trim() }.filter { it.isNotEmpty() }
+        for ((i, line) in clean.withIndex()) {
             val n = norm(line)
+            val bare = n.trim(' ', '.', ':', '!').replace(" ", "")
 
-            // Tlacidlo Prijat musi sediet presne - "Prijat platbu" na obrazovke
-            // po prijati jazdy sa tak nezamiena za ponuku.
-            if (accepts.any { it == n }) accept = true
+            if (bare in BUTTONS) button = line.trim()
 
-            if (CASH_LABELS.any { n.contains(it) }) cash = true
+            if (eta == null) ETA_RE.find(n)?.let { eta = it.groupValues[1].toIntOrNull() }
 
-            if (fare == null) {
-                FARE_RE.find(line)?.let { m ->
-                    val g = m.groupValues[1].ifEmpty { m.groupValues[2] }
-                    fare = g.replace(',', '.').toDoubleOrNull()
-                }
+            if (n.contains("hotovost")) cash = true
+
+            if (dist == null && n.contains("vzdialenos")) {
+                val m = DIST_RE.find(n) ?: clean.getOrNull(i + 1)?.let { DIST_RE.find(norm(it)) }
+                if (m != null) dist = km(m.groupValues[1], m.groupValues[2])
             }
 
-            val found = DIST_RE.findAll(line)
-                .mapNotNull { toKm(it.groupValues[1], it.groupValues[2]) }
-                .toList()
-            if (found.isEmpty()) continue
+            if (surcharge == null && n.contains("navyse")) {
+                EUR_RE.find(line)?.let { surcharge = num(it.groupValues[1]) }
+            }
 
-            val isPickup = PICKUP_LABELS.any { n.contains(it) }
-            val isTrip = TRIP_LABELS.any { n.contains(it) }
-            found.forEach { hits.add(Hit(it, isPickup && !isTrip, isTrip && !isPickup)) }
+            if (rating == null) RATING_RE.find(n)?.let { rating = num(it.groupValues[1]) }
+
+            if (product == null) PRODUCT_RE.find(line)?.let { product = it.groupValues[1] }
         }
 
-        var pickupIdx = hits.indexOfFirst { it.pickupLabel }
-        var tripIdx = hits.indexOfFirst { it.tripLabel }
-
-        // Bez popisiek plati poradie na karte: najprv dojazd, potom dlzka jazdy.
-        if (pickupIdx < 0 && hits.isNotEmpty()) pickupIdx = if (tripIdx == 0) -1 else 0
-        if (tripIdx < 0 || tripIdx == pickupIdx) {
-            tripIdx = hits.indices.firstOrNull { it != pickupIdx && it > pickupIdx } ?: -1
-        }
-
-        val pickup = hits.getOrNull(pickupIdx)?.km
-        val trip = hits.getOrNull(tripIdx)?.km
-
-        return Offer(lines, hits.map { it.km }, pickup, trip, fare, cash, accept)
+        val isOffer = button != null && (eta != null || dist != null)
+        return Offer(isOffer, product, eta, dist, cash, rating, surcharge, button)
     }
 
     fun decide(o: Offer, c: Config): Decision {
-        if (o.allKm.isEmpty()) return Decision(Action.WAIT, "ziadna vzdialenost v texte")
+        if (!o.isOffer) return Decision(Verdict.NONE, "žiadna ponuka")
+        val p = o.pickupKm ?: return Decision(Verdict.WAIT, "vzdialenosť neprečítaná")
 
-        val p = o.pickupKm
-        val t = o.tripKm
-
-        if (p == null) {
-            return if (c.declineOnUnknown) Decision(Action.DECLINE, "dojazd neprecitany")
-            else Decision(Action.WAIT, "dojazd neprecitany")
+        when (c.payment) {
+            Payment.CASH_ONLY -> if (!o.cash) return Decision(Verdict.SKIP, "nie je hotovosť")
+            Payment.CARD_ONLY -> if (o.cash) return Decision(Verdict.SKIP, "hotovosť")
+            Payment.ALL -> {}
         }
-
         if (c.pickupMinKm > 0f && p < c.pickupMinKm - EPS)
-            return Decision(Action.DECLINE, "dojazd ${km(p)} < min ${km(c.pickupMinKm.toDouble())}")
+            return Decision(Verdict.SKIP, "bližšie ako ${kmTxt(c.pickupMinKm.toDouble())}")
         if (c.pickupMaxKm > 0f && p > c.pickupMaxKm + EPS)
-            return Decision(Action.DECLINE, "dojazd ${km(p)} > max ${km(c.pickupMaxKm.toDouble())}")
-
-        if (c.tripMinKm > 0f || c.tripMaxKm > 0f) {
-            if (t == null) {
-                if (c.declineOnUnknown) return Decision(Action.DECLINE, "dlzka jazdy neprecitana")
-                return Decision(Action.WAIT, "dlzka jazdy neprecitana")
-            }
-            if (c.tripMinKm > 0f && t < c.tripMinKm - EPS)
-                return Decision(Action.DECLINE, "jazda ${km(t)} < min ${km(c.tripMinKm.toDouble())}")
-            if (c.tripMaxKm > 0f && t > c.tripMaxKm + EPS)
-                return Decision(Action.DECLINE, "jazda ${km(t)} > max ${km(c.tripMaxKm.toDouble())}")
-        }
-
-        if (c.minFareEur > 0f) {
-            val f = o.fareEur
-            if (f == null) {
-                if (c.declineOnUnknown) return Decision(Action.DECLINE, "cena neprecitana")
-                return Decision(Action.WAIT, "cena neprecitana")
-            }
-            if (f < c.minFareEur - EPS)
-                return Decision(Action.DECLINE, "cena ${eur(f)} < min ${eur(c.minFareEur.toDouble())}")
-        }
-
-        if (c.declineCash && o.cashOnly) return Decision(Action.DECLINE, "iba hotovost")
-
-        return Decision(Action.KEEP, "vyhovuje")
+            return Decision(Verdict.SKIP, "ďalej ako ${kmTxt(c.pickupMaxKm.toDouble())}")
+        return Decision(Verdict.TAKE, "vyhovuje")
     }
 
-    fun km(d: Double) = String.format("%.1f km", d)
-    fun eur(d: Double) = String.format("%.2f €", d)
+    /** "8,6 km" – slovensky s ciarkou. */
+    fun kmTxt(d: Double): String = String.format(Locale.US, "%.1f", d).replace('.', ',') + " km"
+
+    fun eurTxt(d: Double): String = String.format(Locale.US, "%.2f", d).replace('.', ',') + " €"
+
+    /** Riadok na prekrytie / do logu. */
+    fun summary(o: Offer): String = buildList {
+        o.pickupKm?.let { add(kmTxt(it)) }
+        add(if (o.cash) "hotovosť" else "karta")
+        o.rating?.let { add("★" + String.format(Locale.US, "%.2f", it).replace('.', ',')) }
+        o.surchargeEur?.let { add("+" + eurTxt(it)) }
+        o.product?.let { add(it) }
+    }.joinToString(" • ")
+
+    /** Veta pre hlas. */
+    fun speech(o: Offer, d: Decision, details: Boolean): String {
+        val head = if (d.verdict == Verdict.TAKE) "Ber." else "Nechaj."
+        if (!details) return head
+        val dist = o.pickupKm?.let { kmSpoken(it) } ?: ""
+        val pay = if (o.cash) "hotovosť." else "karta."
+        val why = if (d.verdict == Verdict.SKIP) " ${d.reason}." else ""
+        return "$head $dist $pay$why".replace("  ", " ").trim()
+    }
+
+    private fun kmSpoken(d: Double): String {
+        val t = String.format(Locale.US, "%.1f", d)
+        val whole = t.substringBefore('.')
+        val dec = t.substringAfter('.')
+        return if (dec == "0") "$whole kilometrov." else "$whole celá $dec kilometra."
+    }
 }
