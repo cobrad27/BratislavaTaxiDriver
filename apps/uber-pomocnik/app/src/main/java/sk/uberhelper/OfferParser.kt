@@ -12,7 +12,7 @@ import java.util.Locale
  *   Platba v hotovosti        <- len ked je jazda za hotovost
  *   ★ 4,90
  *   Vzdialenosť: 8.6 km       <- dojazd k zakaznikovi
- *   3,05 € navyše (odhad pred SF)
+ *   3,05 € navyše (odhad pred SF)   <- priplatok; ked riadok chyba, priplatok = 0
  *   Zhoda / Prijať
  * Ked chip "Platba v hotovosti" chyba, platba je kartou/v appke.
  */
@@ -36,11 +36,17 @@ object OfferParser {
         val cash: Boolean,
         val rating: Double?,
         val surchargeEur: Double?,
-        val button: String?
+        val button: String?,
+        /** Riadok "navyše" je na karte, ale sumu sa nepodarilo precitat. */
+        val surchargeUnread: Boolean = false
     ) {
+        /** Priplatok na filter: bez riadku "navyše" = 0 €. */
+        val surcharge: Double? get() = if (surchargeUnread) null else (surchargeEur ?: 0.0)
+
         /** Na porovnanie dvoch citani tej istej karty. */
         fun signature(): String =
-            "${pickupKm?.let { String.format(Locale.US, "%.1f", it) } ?: "?"}|$cash"
+            "${pickupKm?.let { String.format(Locale.US, "%.1f", it) } ?: "?"}|$cash|" +
+                (surcharge?.let { String.format(Locale.US, "%.2f", it) } ?: "?")
     }
 
     enum class Verdict { NONE, WAIT, TAKE, SKIP }
@@ -88,6 +94,7 @@ object OfferParser {
         var rating: Double? = null
         var surcharge: Double? = null
         var button: String? = null
+        var surchargeLine = false
 
         val clean = lines.map { it.trim() }.filter { it.isNotEmpty() }
         for ((i, line) in clean.withIndex()) {
@@ -105,6 +112,7 @@ object OfferParser {
                 if (m != null) dist = km(m.groupValues[1], m.groupValues[2])
             }
 
+            if (n.contains("navyse")) surchargeLine = true
             if (surcharge == null && n.contains("navyse")) {
                 EUR_RE.find(line)?.let { surcharge = num(it.groupValues[1]) }
             }
@@ -115,7 +123,8 @@ object OfferParser {
         }
 
         val isOffer = button != null && (eta != null || dist != null)
-        return Offer(isOffer, product, eta, dist, cash, rating, surcharge, button)
+        return Offer(isOffer, product, eta, dist, cash, rating, surcharge, button,
+            surchargeUnread = surchargeLine && surcharge == null)
     }
 
     fun decide(o: Offer, c: Config): Decision {
@@ -131,6 +140,13 @@ object OfferParser {
             return Decision(Verdict.SKIP, "bližšie ako ${kmTxt(c.pickupMinKm.toDouble())}")
         if (c.pickupMaxKm > 0f && p > c.pickupMaxKm + EPS)
             return Decision(Verdict.SKIP, "ďalej ako ${kmTxt(c.pickupMaxKm.toDouble())}")
+        if (c.surchargeMinEur > 0f || c.surchargeMaxEur > 0f) {
+            val s = o.surcharge ?: return Decision(Verdict.WAIT, "príplatok neprečítaný")
+            if (c.surchargeMinEur > 0f && s < c.surchargeMinEur - EPS)
+                return Decision(Verdict.SKIP, "príplatok pod ${eurTxt(c.surchargeMinEur.toDouble())}")
+            if (c.surchargeMaxEur > 0f && s > c.surchargeMaxEur + EPS)
+                return Decision(Verdict.SKIP, "príplatok nad ${eurTxt(c.surchargeMaxEur.toDouble())}")
+        }
         return Decision(Verdict.TAKE, "vyhovuje")
     }
 
@@ -154,9 +170,13 @@ object OfferParser {
         if (!details) return head
         val dist = o.pickupKm?.let { kmSpoken(it) } ?: ""
         val pay = if (o.cash) "hotovosť." else "karta."
+        val sur = o.surchargeEur?.takeIf { it > 0.0 }?.let { " príplatok ${eurSpoken(it)}." } ?: ""
         val why = if (d.verdict == Verdict.SKIP) " ${d.reason}." else ""
-        return "$head $dist $pay$why".replace("  ", " ").trim()
+        return "$head $dist $pay$sur$why".replace("  ", " ").trim()
     }
+
+    private fun eurSpoken(d: Double): String =
+        String.format(Locale.US, "%.2f", d).replace('.', ',').removeSuffix(",00") + " eura"
 
     private fun kmSpoken(d: Double): String {
         val t = String.format(Locale.US, "%.1f", d)
