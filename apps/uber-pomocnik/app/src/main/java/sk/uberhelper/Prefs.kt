@@ -22,6 +22,8 @@ object Prefs {
                 .getOrDefault(d.payment),
             pickupMinKm = half(p.getFloat("pickupMinKm", d.pickupMinKm)),
             pickupMaxKm = half(p.getFloat("pickupMaxKm", d.pickupMaxKm)),
+            surchargeMinEur = half(p.getFloat("surchargeMinEur", d.surchargeMinEur)),
+            surchargeMaxEur = half(p.getFloat("surchargeMaxEur", d.surchargeMaxEur)),
             speak = p.getBoolean("speak", d.speak),
             speakDetails = p.getBoolean("speakDetails", d.speakDetails),
             showOverlay = p.getBoolean("showOverlay", d.showOverlay),
@@ -35,6 +37,8 @@ object Prefs {
             putString("payment", c.payment.name)
             putFloat("pickupMinKm", c.pickupMinKm)
             putFloat("pickupMaxKm", c.pickupMaxKm)
+            putFloat("surchargeMinEur", c.surchargeMinEur)
+            putFloat("surchargeMaxEur", c.surchargeMaxEur)
             putBoolean("speak", c.speak)
             putBoolean("speakDetails", c.speakDetails)
             putBoolean("showOverlay", c.showOverlay)
