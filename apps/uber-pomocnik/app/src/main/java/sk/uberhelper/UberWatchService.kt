@@ -1,32 +1,36 @@
 package sk.uberhelper
 
 import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Path
-import android.graphics.Rect
+import android.media.AudioAttributes
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.speech.tts.TextToSpeech
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
-import kotlin.math.max
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.Locale
 
+/**
+ * Pri ponuke jazdy spravi snimku obrazovky, OCR precita kartu
+ * a pomocnik povie BER / NECHAJ. Nic nestlaca – X tukne vodic sam.
+ */
 class UberWatchService : AccessibilityService() {
 
     companion object {
-        @Volatile
-        var running: Boolean = false
-            private set
+        @Volatile var running = false; private set
+        @Volatile var instance: UberWatchService? = null; private set
 
-        @Volatile
-        var instance: UberWatchService? = null
-            private set
-
-        private const val SCAN_DEBOUNCE_MS = 120L
-        private const val COOLDOWN_MS = 2500L
-        private const val MAX_NODES = 1200
-        private const val MAX_DEPTH = 70
+        private const val SCAN_INTERVAL_MS = 700L
+        private const val BURST_MS = 8000L
+        private const val READS_TO_CONFIRM = 2
+        private const val MISSES_TO_RESET = 2
 
         private val GREEN = Color.parseColor("#4ADE80")
         private val RED = Color.parseColor("#F87171")
@@ -36,15 +40,20 @@ class UberWatchService : AccessibilityService() {
 
     private val main = Handler(Looper.getMainLooper())
     private var overlay: OverlayManager? = null
+    private var recognizer: TextRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
 
-    @Volatile
-    private var cfg = Config()
+    @Volatile private var cfg = Config()
 
+    private var burstUntil = 0L
+    private var manual = false
+    private var scanning = false
+    private var offerVisible = false
+    private var announced = false
     private var lastSig = ""
-    private var sigCount = 0
-    private var busy = false
-    private var scheduled = false
-    private var lastActionAt = 0L
+    private var sameReads = 0
+    private var misses = 0
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -52,357 +61,204 @@ class UberWatchService : AccessibilityService() {
         instance = this
         cfg = Prefs.load(this)
         overlay = OverlayManager(this)
-        applyOverlayVisibility()
-        LogBus.add("Služba pripojená. Sledujem: ${cfg.packageList().joinToString()}")
-        setIdle("Uber pomocník", if (cfg.enabled) "zapnuté – čakám na ponuku" else "vypnuté")
+        recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        initTts()
+        applyOverlay()
+        LogBus.add("Služba pripojená ${BuildConfig.VERSION_NAME}. Sledujem: ${cfg.packageList().joinToString()}")
+        if (Build.VERSION.SDK_INT < 30) LogBus.add("Android < 11 – snímka obrazovky nie je dostupná")
+        idle()
+    }
+
+    private fun initTts() {
+        tts = TextToSpeech(this) { st ->
+            if (st == TextToSpeech.SUCCESS) {
+                val r = tts?.setLanguage(Locale("sk", "SK")) ?: TextToSpeech.ERROR
+                tts?.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                ttsReady = true
+                if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)
+                    LogBus.add("Hlas: slovenčina nie je nainštalovaná, použije sa predvolený jazyk")
+                else LogBus.add("Hlas pripravený")
+            } else LogBus.add("Hlas sa nepodarilo spustiť ($st)")
+        }
     }
 
     override fun onDestroy() {
         running = false
         instance = null
+        main.removeCallbacksAndMessages(null)
         overlay?.detach()
-        overlay = null
-        LogBus.add("Služba odpojená")
+        tts?.shutdown()
+        recognizer?.close()
         super.onDestroy()
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        running = false
+        instance = null
+        return super.onUnbind(intent)
     }
 
     override fun onInterrupt() {}
 
     fun reloadConfig() {
         cfg = Prefs.load(this)
-        applyOverlayVisibility()
+        applyOverlay()
+        LogBus.add("Nastavenia: ${cfg.payment.label}, dojazd ${range()}, " +
+            if (cfg.enabled) "zapnuté" else "vypnuté")
+        idle()
     }
 
-    private fun applyOverlayVisibility() {
-        if (cfg.showOverlay && cfg.enabled) overlay?.attach() else overlay?.detach()
+    private fun range(): String {
+        val od = if (cfg.pickupMinKm > 0f) OfferParser.kmTxt(cfg.pickupMinKm.toDouble()) else "0"
+        val doo = if (cfg.pickupMaxKm > 0f) OfferParser.kmTxt(cfg.pickupMaxKm.toDouble()) else "∞"
+        return "$od – $doo"
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (busy) return
-        val pkg = event?.packageName?.toString() ?: return
-        cfg = Prefs.load(this)
-        if (!cfg.enabled) {
-            overlay?.detach()
-            return
-        }
-        if (!cfg.packageList().contains(pkg)) return
-        applyOverlayVisibility()
-        scheduleScan()
+    private fun applyOverlay() {
+        if (cfg.showOverlay) overlay?.attach() else overlay?.detach()
     }
 
-    private fun scheduleScan() {
-        if (scheduled) return
-        scheduled = true
+    private fun idle() {
+        overlay?.update("Uber pomocník", if (cfg.enabled) "čakám na ponuku" else "vypnuté", GREY)
+    }
+
+    fun say(text: String) {
+        if (!ttsReady) { LogBus.add("Hlas ešte nie je pripravený"); return }
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "up-${SystemClock.uptimeMillis()}")
+    }
+
+    /** Tlacidlo v appke: skenuje 15 s bez ohladu na to, ktora appka je hore (test so screenshotom v galerii). */
+    fun manualScan(delayMs: Long) {
+        LogBus.add("Ručné skenovanie o ${delayMs / 1000} s")
         main.postDelayed({
-            scheduled = false
-            try {
-                scan()
-            } catch (t: Throwable) {
-                LogBus.add("Chyba pri čítaní: ${t.message}")
-                busy = false
-            }
-        }, SCAN_DEBOUNCE_MS)
+            manual = true
+            resetCard()
+            startBurst(15000L)
+        }, delayMs)
     }
 
-    private class Snapshot(
-        val lines: List<String>,
-        val nodes: List<AccessibilityNodeInfo>
-    )
-
-    private fun snapshot(): Snapshot {
-        val lines = ArrayList<String>()
-        val nodes = ArrayList<AccessibilityNodeInfo>()
-        for (root in collectRoots()) walk(root, lines, nodes, 0)
-        return Snapshot(lines, nodes)
-    }
-
-    private fun collectRoots(): List<AccessibilityNodeInfo> {
-        val pkgs = cfg.packageList()
-        val out = ArrayList<AccessibilityNodeInfo>()
-        // Ponuka jazdy casto bezi vo vlastnom okne - rootInActiveWindow ju minie.
-        try {
-            for (w in windows) {
-                val r = w.root ?: continue
-                if (pkgs.contains(r.packageName?.toString())) out.add(r)
-            }
-        } catch (_: Throwable) {
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        if (e == null || !cfg.enabled) return
+        val pkg = e.packageName?.toString()
+        when (e.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ->
+                if (pkg != null && pkg in cfg.packageList()) startBurst(BURST_MS)
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED ->
+                if (uberWindowPresent()) startBurst(BURST_MS)
         }
-        if (out.isEmpty()) rootInActiveWindow?.let {
-            if (pkgs.contains(it.packageName?.toString())) out.add(it)
-        }
-        return out
     }
 
-    private fun walk(
-        node: AccessibilityNodeInfo?,
-        lines: MutableList<String>,
-        nodes: MutableList<AccessibilityNodeInfo>,
-        depth: Int
-    ) {
-        if (node == null || depth > MAX_DEPTH || nodes.size > MAX_NODES) return
-        nodes.add(node)
-        node.text?.toString()?.let { if (it.isNotBlank()) lines.add(it) }
-        node.contentDescription?.toString()?.let { if (it.isNotBlank()) lines.add(it) }
-        val n = node.childCount
-        for (i in 0 until n) walk(node.getChild(i), lines, nodes, depth + 1)
+    private fun uberWindowPresent(): Boolean = try {
+        windows.any { w ->
+            val r = w.root
+            val p = r?.packageName?.toString()
+            p != null && p in cfg.packageList()
+        }
+    } catch (_: Throwable) { false }
+
+    private fun startBurst(ms: Long) {
+        burstUntil = maxOf(burstUntil, SystemClock.uptimeMillis() + ms)
+        if (!scanning) {
+            scanning = true
+            main.post { scan() }
+        }
+    }
+
+    private fun scheduleNext() {
+        val now = SystemClock.uptimeMillis()
+        if (now < burstUntil || offerVisible) {
+            main.postDelayed({ scan() }, SCAN_INTERVAL_MS)
+        } else {
+            scanning = false
+            manual = false
+        }
     }
 
     private fun scan() {
-        if (busy) return
-        val snap = snapshot()
-        if (snap.nodes.isEmpty()) return
+        if (!cfg.enabled && !manual) { scanning = false; return }
+        if (Build.VERSION.SDK_INT < 30) { scanning = false; return }
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(res: ScreenshotResult) {
+                        val hw = res.hardwareBuffer
+                        val bmp = try {
+                            Bitmap.wrapHardwareBuffer(hw, res.colorSpace)
+                                ?.copy(Bitmap.Config.ARGB_8888, false)
+                        } finally { hw.close() }
+                        if (bmp == null) { LogBus.add("Snímka prázdna"); scheduleNext(); return }
+                        ocr(bmp)
+                    }
 
-        val offer = OfferParser.parse(snap.lines, cfg.acceptList())
-        val close = findCloseNode(snap.nodes)
-
-        val acceptOk = !cfg.requireAcceptButton || offer.hasAcceptButton
-        val isOffer = acceptOk && close != null && offer.allKm.isNotEmpty()
-
-        if (!isOffer) {
-            lastSig = ""
-            sigCount = 0
-            val why = buildString {
-                if (!acceptOk) append("bez tlačidla Prijať")
-                if (close == null) {
-                    if (isNotEmpty()) append(" · ")
-                    append("bez X")
-                }
-                if (offer.allKm.isEmpty()) {
-                    if (isNotEmpty()) append(" · ")
-                    append("bez km")
-                }
-            }
-            setIdle("Čakám na ponuku", why.ifEmpty { "nič na obrazovke" })
-            return
-        }
-
-        val sig = offer.signature()
-        if (sig == lastSig) sigCount++ else {
-            lastSig = sig
-            sigCount = 1
-        }
-
-        val dec = OfferParser.decide(offer, cfg)
-        showOffer(offer, dec, sigCount)
-
-        if (dec.action != OfferParser.Action.DECLINE) return
-        if (sigCount < max(1, cfg.confirmReads)) return
-        if (SystemClock.uptimeMillis() - lastActionAt < COOLDOWN_MS) return
-
-        lastActionAt = SystemClock.uptimeMillis()
-
-        if (cfg.dryRun) {
-            LogBus.add("NASUCHO – klikol by som X (${dec.reason})")
-            overlay?.update("NASUCHO: X", dec.reason, AMBER)
-            return
-        }
-
-        busy = true
-        LogBus.add("ODMIETAM: ${dec.reason}")
-        tryStrategy(1, close!!)
-    }
-
-    private fun findCloseNode(nodes: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
-        // Popisy prvkov sa porovnavaju bez diakritiky, takze aj kluce musia prejst norm().
-        val keys = cfg.closeList().map { OfferParser.norm(it) }.filter { it.isNotEmpty() }
-        var best: AccessibilityNodeInfo? = null
-        var bestScore = 0
-
-        for (node in nodes) {
-            val id = node.viewIdResourceName?.lowercase() ?: ""
-            val desc = OfferParser.norm(node.contentDescription?.toString() ?: "")
-            val txt = OfferParser.norm(node.text?.toString() ?: "")
-
-            var score = 0
-            if (id.isNotEmpty() && keys.any { id.contains(it) }) score += 60
-            if (desc.isNotEmpty()) {
-                if (keys.any { desc == it }) score += 55
-                else if (keys.any { desc.contains(it) && it.length > 2 }) score += 35
-            }
-            if (txt == "x" || txt == "×" || txt == "✕") score += 30
-            if (score == 0) continue
-
-            if (node.isClickable) score += 25
-            if (node.isEnabled) score += 5
-
-            val r = Rect()
-            node.getBoundsInScreen(r)
-            if (r.width() <= 0 || r.height() <= 0) continue
-            // X je male stvorcove tlacidlo, nie cely panel.
-            val w = r.width()
-            val h = r.height()
-            if (w in 24..260 && h in 24..260) score += 20
-            val ratio = w.toFloat() / h.toFloat()
-            if (ratio in 0.6f..1.7f) score += 10
-
-            if (score > bestScore) {
-                bestScore = score
-                best = node
-            }
-        }
-        return if (bestScore >= 55) best else null
-    }
-
-    private fun tryStrategy(step: Int, node: AccessibilityNodeInfo) {
-        when (step) {
-            1 -> {
-                val ok = clickNodeTree(node)
-                LogBus.add("1) klik na prvok: ${if (ok) "odoslaný" else "neúspešný"}")
-                if (ok) verifyLater(step, node, 400L) else tryStrategy(2, node)
-            }
-            2 -> {
-                gestureOnNode(node) { ok ->
-                    LogBus.add("2) gesto na súradnice: ${if (ok) "dokončené" else "zlyhalo"}")
-                    if (ok) verifyLater(step, node, 450L) else tryStrategy(3, node)
-                }
-            }
-            3 -> {
-                if (cfg.allowBackFallback) {
-                    val ok = performGlobalAction(GLOBAL_ACTION_BACK)
-                    LogBus.add("3) systémové Späť: $ok")
-                    verifyLater(step, node, 500L)
-                } else {
-                    finish(false, "X sa nepodarilo potvrdiť")
-                }
-            }
-            else -> finish(false, "vyčerpané možnosti")
+                    override fun onFailure(code: Int) {
+                        LogBus.add("Snímka zlyhala (kód $code)")
+                        scheduleNext()
+                    }
+                })
+        } catch (t: Throwable) {
+            LogBus.add("Snímka chyba: ${t.message}")
+            scheduleNext()
         }
     }
 
-    private fun verifyLater(step: Int, node: AccessibilityNodeInfo, delay: Long) {
-        main.postDelayed({
-            if (!offerStillOnScreen()) {
-                finish(true, "zatvorené krokom $step")
-            } else {
-                LogBus.add("krok $step neúčinný – ponuka stále na obrazovke")
-                tryStrategy(step + 1, node)
+    private fun ocr(bmp: Bitmap) {
+        val rec = recognizer ?: run { scheduleNext(); return }
+        rec.process(InputImage.fromBitmap(bmp, 0))
+            .addOnSuccessListener { text ->
+                val lines = text.textBlocks.flatMap { b -> b.lines.map { it.text } }
+                handle(lines)
             }
-        }, delay)
+            .addOnFailureListener { LogBus.add("OCR chyba: ${it.message}") }
+            .addOnCompleteListener {
+                bmp.recycle()
+                scheduleNext()
+            }
     }
 
-    private fun offerStillOnScreen(): Boolean {
-        return try {
-            val snap = snapshot()
-            val o = OfferParser.parse(snap.lines, cfg.acceptList())
-            if (cfg.requireAcceptButton) o.hasAcceptButton
-            else findCloseNode(snap.nodes) != null && o.allKm.isNotEmpty()
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    private fun finish(success: Boolean, msg: String) {
-        busy = false
+    private fun resetCard() {
+        offerVisible = false
+        announced = false
         lastSig = ""
-        sigCount = 0
-        lastActionAt = SystemClock.uptimeMillis()
-        LogBus.add(if (success) "HOTOVO – $msg" else "NEPODARILO SA – $msg")
-        overlay?.update(
-            if (success) "ODMIETNUTÉ" else "X ZLYHALO",
-            msg,
-            if (success) GREEN else RED
-        )
+        sameReads = 0
+        misses = 0
     }
 
-    private fun clickNodeTree(node: AccessibilityNodeInfo): Boolean {
-        try {
-            node.refresh()
-        } catch (_: Throwable) {
-        }
-        var n: AccessibilityNodeInfo? = node
-        var hop = 0
-        while (n != null && hop < 6) {
-            if (n.isClickable && n.isEnabled) {
-                if (n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+    private fun handle(lines: List<String>) {
+        val o = OfferParser.parse(lines)
+        if (!o.isOffer) {
+            if (offerVisible && ++misses >= MISSES_TO_RESET) {
+                LogBus.add("Ponuka zmizla")
+                resetCard()
+                idle()
             }
-            n = try {
-                n.parent
-            } catch (_: Throwable) {
-                null
-            }
-            hop++
-        }
-        return try {
-            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    /**
-     * Gesto na stred prvku. Prekrytie sa pred gestom cele odoberie - prave prekrytie
-     * nad cielovym tlacidlom je najcastejsi dovod, preco "TAP prebehol", ale ponuka
-     * sa nezavrela (Android zahadzuje dotyky cez cudzie okno).
-     */
-    private fun gestureOnNode(node: AccessibilityNodeInfo, cb: (Boolean) -> Unit) {
-        val r = Rect()
-        try {
-            node.refresh()
-        } catch (_: Throwable) {
-        }
-        node.getBoundsInScreen(r)
-        if (r.width() <= 0 || r.height() <= 0) {
-            cb(false)
             return
         }
-        val x = r.exactCenterX()
-        val y = r.exactCenterY()
-        val wasShown = overlay?.isAttached() == true
-        overlay?.detach()
-        LogBus.add("gesto na ${x.toInt()},${y.toInt()} (prvok ${r.width()}×${r.height()}), prekrytie odobrané")
+        misses = 0
+        offerVisible = true
+        if (announced) return
 
-        main.postDelayed({
-            val path = Path().apply { moveTo(x, y) }
-            val gd = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, cfg.tapDurationMs))
-                .build()
-            val restore = {
-                if (wasShown) main.postDelayed({ applyOverlayVisibility() }, 250)
-            }
-            val dispatched = try {
-                dispatchGesture(gd, object : GestureResultCallback() {
-                    override fun onCompleted(d: GestureDescription?) {
-                        restore()
-                        cb(true)
-                    }
-
-                    override fun onCancelled(d: GestureDescription?) {
-                        restore()
-                        cb(false)
-                    }
-                }, null)
-            } catch (t: Throwable) {
-                LogBus.add("dispatchGesture vyhodil ${t.message}")
-                false
-            }
-            if (!dispatched) {
-                restore()
-                cb(false)
-            }
-        }, 100L)
-    }
-
-    private fun setIdle(title: String, detail: String) {
-        overlay?.update(title, detail, GREY)
-    }
-
-    private fun showOffer(o: OfferParser.Offer, d: OfferParser.Decision, confirms: Int) {
-        val p = o.pickupKm?.let { OfferParser.km(it) } ?: "?"
-        val t = o.tripKm?.let { OfferParser.km(it) } ?: "?"
-        val f = o.fareEur?.let { OfferParser.eur(it) } ?: "?"
-        val head = when (d.action) {
-            OfferParser.Action.DECLINE -> "NEVYHOVUJE"
-            OfferParser.Action.KEEP -> "VYHOVUJE"
-            OfferParser.Action.WAIT -> "ČAKÁM"
+        val d = OfferParser.decide(o, cfg)
+        if (d.verdict == OfferParser.Verdict.WAIT) {
+            overlay?.update("ČÍTAM…", d.reason, AMBER)
+            return
         }
-        val color = when (d.action) {
-            OfferParser.Action.DECLINE -> RED
-            OfferParser.Action.KEEP -> GREEN
-            OfferParser.Action.WAIT -> AMBER
-        }
-        val need = max(1, cfg.confirmReads)
-        val suffix = if (cfg.dryRun) "\n[nasucho]" else ""
-        val detail = "dojazd $p · jazda $t · $f\n${d.reason}\nčítanie $confirms/$need$suffix"
-        overlay?.update(head, detail, color)
+
+        val sig = o.signature()
+        sameReads = if (sig == lastSig) sameReads + 1 else 1
+        lastSig = sig
+        if (sameReads < READS_TO_CONFIRM) return
+
+        announced = true
+        val take = d.verdict == OfferParser.Verdict.TAKE
+        val sum = OfferParser.summary(o)
+        overlay?.update(if (take) "BER" else "NECHAJ", if (take) sum else "$sum • ${d.reason}",
+            if (take) GREEN else RED)
+        LogBus.add("${if (take) "BER" else "NECHAJ"}: $sum (${d.reason})")
+        if (cfg.speak) say(OfferParser.speech(o, d, cfg.speakDetails))
     }
 }
