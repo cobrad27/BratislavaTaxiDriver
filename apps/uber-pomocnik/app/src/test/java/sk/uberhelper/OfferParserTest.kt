@@ -2,82 +2,91 @@ package sk.uberhelper
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/** Texty prepisane z realnych screenshotov ponuk (december 2026). */
 class OfferParserTest {
 
-    private val acc = Config().acceptList()
-
-    private fun p(vararg lines: String) = OfferParser.parse(lines.toList(), acc)
+    private fun p(vararg l: String) = OfferParser.parse(l.toList())
+    private val all = Config(payment = Payment.ALL, pickupMinKm = 0f, pickupMaxKm = 0f)
 
     @Test
-    fun slovenskaPonuka() {
+    fun priorityKartaS8km() {
         val o = p(
-            "UberX", "4,85", "12,50 €",
-            "5 min (1,3 km) od vás", "Hlavná 12, Bratislava",
-            "24 min (18,2 km) jazda", "Letisko", "Prijať"
+            "EVAAUSDT", "0.4585", "235.63M", "Radar ciest",
+            "UberX Priority", "Ešte 13 min.", "★ 4,90", "Vzdialenosť: 8.6 km",
+            "3,05 € navyše (odhad pred SF)",
+            "\$0,80 € navyše je súčasťou prioritného vyzdvihnutia", "Zhoda"
         )
-        assertEquals(1.3, o.pickupKm!!, 0.01)
-        assertEquals(18.2, o.tripKm!!, 0.01)
-        assertEquals(12.5, o.fareEur!!, 0.01)
-        assertTrue(o.hasAcceptButton)
+        assertTrue(o.isOffer)
+        assertEquals(8.6, o.pickupKm!!, 0.01)
+        assertEquals(13, o.etaMin)
+        assertFalse(o.cash)
+        assertEquals(4.90, o.rating!!, 0.001)
+        assertEquals(3.05, o.surchargeEur!!, 0.001)
+        assertEquals("UberX Priority", o.product)
     }
 
     @Test
-    fun bezPopisiekPlatiPoradie() {
-        val o = p("UberX", "9,80 €", "3 min", "2,5 km", "21 min", "14,0 km", "Prijať")
-        assertEquals(2.5, o.pickupKm!!, 0.01)
-        assertEquals(14.0, o.tripKm!!, 0.01)
+    fun hotovost6km() {
+        val o = p("UberX", "Ešte 11 min.", "Platba v hotovosti", "5,00", "Vzdialenosť: 6.0 km", "Zhoda")
+        assertTrue(o.isOffer)
+        assertTrue(o.cash)
+        assertEquals(6.0, o.pickupKm!!, 0.01)
     }
 
     @Test
-    fun metreSaPrepocitaju() {
-        val o = p("800 m od vás", "Prijať")
-        assertEquals(0.8, o.pickupKm!!, 0.01)
+    fun exkluzivnePrijat() {
+        val o = p("UberX", "Exkluzívne", "Ešte 3 min.", "4,96", "Vzdialenosť: 0.3 km", "Prijať")
+        assertTrue(o.isOffer)
+        assertEquals(0.3, o.pickupKm!!, 0.01)
+        assertEquals("Prijať", o.button)
     }
 
     @Test
-    fun minutySaNepovazujuZaMetre() {
-        val o = p("74 min", "Prijať")
-        assertTrue(o.allKm.isEmpty())
-        assertNull(o.pickupKm)
-    }
-
-    /** Obrazovka po prijati jazdy nesmie byt povazovana za ponuku. */
-    @Test
-    fun prijatPlatbuNieJePrijat() {
-        val o = p("Piaristengasse 47", "Wien", "74 min", "72,8 km", "Prijať platbu")
-        assertFalse(o.hasAcceptButton)
+    fun ocrBezDiakritikyARozdelenyRiadok() {
+        val o = p("UberX", "Este 8 min.", "Platba v hotovosti", "4,88", "Vzdialenost:", "4.8 km", "Zhoda")
+        assertEquals(4.8, o.pickupKm!!, 0.01)
+        assertTrue(o.cash)
     }
 
     @Test
-    fun hotovostSaRozpozna() {
-        val o = p("Iba hotovosť", "4,0 km od vás", "8,00 €", "Prijať")
-        assertTrue(o.cashOnly)
+    fun obrazovkaBezPonukyNieJePonuka() {
+        val o = p("Príjem", "Platba", "14,40 €", "Kredity a promo akcie pre cestujúcich", "Vzdialenosť 3 km")
+        assertFalse(o.isOffer)
+        assertEquals(OfferParser.Verdict.NONE, OfferParser.decide(o, all).verdict)
     }
 
     @Test
-    fun filterDojazdu() {
-        val c = Config(pickupMaxKm = 5f, dryRun = true)
-        val blizko = p("2,0 km od vás", "10,00 €", "Prijať")
-        val daleko = p("7,5 km od vás", "10,00 €", "Prijať")
-        assertEquals(OfferParser.Action.KEEP, OfferParser.decide(blizko, c).action)
-        assertEquals(OfferParser.Action.DECLINE, OfferParser.decide(daleko, c).action)
+    fun filterPlatby() {
+        val karta = p("Ešte 13 min.", "Vzdialenosť: 2.5 km", "Zhoda")
+        val cash = p("Ešte 13 min.", "Platba v hotovosti", "Vzdialenosť: 2.5 km", "Zhoda")
+        val lenCash = all.copy(payment = Payment.CASH_ONLY)
+        val lenKarta = all.copy(payment = Payment.CARD_ONLY)
+        assertEquals(OfferParser.Verdict.SKIP, OfferParser.decide(karta, lenCash).verdict)
+        assertEquals(OfferParser.Verdict.TAKE, OfferParser.decide(cash, lenCash).verdict)
+        assertEquals(OfferParser.Verdict.SKIP, OfferParser.decide(cash, lenKarta).verdict)
+        assertEquals(OfferParser.Verdict.TAKE, OfferParser.decide(karta, lenKarta).verdict)
     }
 
     @Test
-    fun krokPolkilometra() {
-        val c = Config(pickupMaxKm = 2.5f)
-        assertEquals(OfferParser.Action.KEEP, OfferParser.decide(p("2,5 km od vás"), c).action)
-        assertEquals(OfferParser.Action.DECLINE, OfferParser.decide(p("3,0 km od vás"), c).action)
+    fun filterVzdialenostiOdDo() {
+        val c = all.copy(pickupMinKm = 1.0f, pickupMaxKm = 5.0f)
+        fun v(km: String) = OfferParser.decide(p("Ešte 5 min.", "Vzdialenosť: $km km", "Zhoda"), c).verdict
+        assertEquals(OfferParser.Verdict.SKIP, v("0.3"))
+        assertEquals(OfferParser.Verdict.TAKE, v("1.0"))
+        assertEquals(OfferParser.Verdict.TAKE, v("5.0"))
+        assertEquals(OfferParser.Verdict.SKIP, v("5.3"))
     }
 
     @Test
-    fun neznamyUdajStandardneNeklika() {
-        val c = Config(pickupMaxKm = 5f, tripMinKm = 10f, declineOnUnknown = false)
-        val o = p("2,0 km od vás", "Prijať")
-        assertEquals(OfferParser.Action.WAIT, OfferParser.decide(o, c).action)
+    fun hlas() {
+        val o = p("Ešte 11 min.", "Platba v hotovosti", "Vzdialenosť: 6.0 km", "Zhoda")
+        val c = all.copy(pickupMaxKm = 5f)
+        val s = OfferParser.speech(o, OfferParser.decide(o, c), true)
+        assertEquals("Nechaj. 6 kilometrov. hotovosť. ďalej ako 5,0 km.", s)
+        val k = p("Ešte 3 min.", "Vzdialenosť: 2.5 km", "Zhoda")
+        assertEquals("Ber. 2 celá 5 kilometra. karta.", OfferParser.speech(k, OfferParser.decide(k, c), true))
     }
 }
