@@ -1,5 +1,5 @@
 <resources>
     <string name="app_name">Uber pomocník</string>
-    <string name="service_label">Uber pomocník – filter ponúk</string>
-    <string name="service_description">Číta text ponuky jazdy v aplikácii vodiča a pri nevyhovujúcej vzdialenosti stlačí X. Žiadne dáta neopúšťajú zariadenie.</string>
+    <string name="service_label">Uber pomocník – ber / nechaj</string>
+    <string name="service_description">Pri ponuke jazdy prečíta zo snímky obrazovky vzdialenosť a spôsob platby a povie BER alebo NECHAJ. Nič nestláča. Žiadne dáta neopúšťajú zariadenie.</string>
 </resources>
