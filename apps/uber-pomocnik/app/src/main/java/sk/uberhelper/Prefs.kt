@@ -2,56 +2,43 @@ package sk.uberhelper
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlin.math.roundToInt
 
 object Prefs {
-    private const val FILE = "uberpomocnik"
+    private const val FILE = "uberpomocnik3"
 
     fun sp(ctx: Context): SharedPreferences =
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+
+    /** Zaokruhli na 0,5 km, aby Slider nespadol na nepovolenej hodnote. */
+    fun half(v: Float): Float = (v * 2f).roundToInt() / 2f
 
     fun load(ctx: Context): Config {
         val p = sp(ctx)
         val d = Config()
         return Config(
             enabled = p.getBoolean("enabled", d.enabled),
-            dryRun = p.getBoolean("dryRun", d.dryRun),
+            payment = runCatching { Payment.valueOf(p.getString("payment", d.payment.name)!!) }
+                .getOrDefault(d.payment),
+            pickupMinKm = half(p.getFloat("pickupMinKm", d.pickupMinKm)),
+            pickupMaxKm = half(p.getFloat("pickupMaxKm", d.pickupMaxKm)),
+            speak = p.getBoolean("speak", d.speak),
+            speakDetails = p.getBoolean("speakDetails", d.speakDetails),
             showOverlay = p.getBoolean("showOverlay", d.showOverlay),
-            pickupMinKm = p.getFloat("pickupMinKm", d.pickupMinKm),
-            pickupMaxKm = p.getFloat("pickupMaxKm", d.pickupMaxKm),
-            tripMinKm = p.getFloat("tripMinKm", d.tripMinKm),
-            tripMaxKm = p.getFloat("tripMaxKm", d.tripMaxKm),
-            minFareEur = p.getFloat("minFareEur", d.minFareEur),
-            declineCash = p.getBoolean("declineCash", d.declineCash),
-            declineOnUnknown = p.getBoolean("declineOnUnknown", d.declineOnUnknown),
-            confirmReads = p.getInt("confirmReads", d.confirmReads),
-            requireAcceptButton = p.getBoolean("requireAcceptButton", d.requireAcceptButton),
-            allowBackFallback = p.getBoolean("allowBackFallback", d.allowBackFallback),
-            tapDurationMs = p.getLong("tapDurationMs", d.tapDurationMs),
-            targetPackages = p.getString("targetPackages", d.targetPackages) ?: d.targetPackages,
-            acceptKeywords = p.getString("acceptKeywords", d.acceptKeywords) ?: d.acceptKeywords,
-            closeKeywords = p.getString("closeKeywords", d.closeKeywords) ?: d.closeKeywords
+            targetPackages = p.getString("targetPackages", d.targetPackages) ?: d.targetPackages
         )
     }
 
     fun save(ctx: Context, c: Config) {
         sp(ctx).edit().apply {
             putBoolean("enabled", c.enabled)
-            putBoolean("dryRun", c.dryRun)
-            putBoolean("showOverlay", c.showOverlay)
+            putString("payment", c.payment.name)
             putFloat("pickupMinKm", c.pickupMinKm)
             putFloat("pickupMaxKm", c.pickupMaxKm)
-            putFloat("tripMinKm", c.tripMinKm)
-            putFloat("tripMaxKm", c.tripMaxKm)
-            putFloat("minFareEur", c.minFareEur)
-            putBoolean("declineCash", c.declineCash)
-            putBoolean("declineOnUnknown", c.declineOnUnknown)
-            putInt("confirmReads", c.confirmReads)
-            putBoolean("requireAcceptButton", c.requireAcceptButton)
-            putBoolean("allowBackFallback", c.allowBackFallback)
-            putLong("tapDurationMs", c.tapDurationMs)
+            putBoolean("speak", c.speak)
+            putBoolean("speakDetails", c.speakDetails)
+            putBoolean("showOverlay", c.showOverlay)
             putString("targetPackages", c.targetPackages)
-            putString("acceptKeywords", c.acceptKeywords)
-            putString("closeKeywords", c.closeKeywords)
         }.apply()
     }
 }
