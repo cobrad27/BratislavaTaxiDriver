@@ -81,6 +81,32 @@ class OfferParserTest {
     }
 
     @Test
+    fun filterPriplatkuOdDo() {
+        val c = all.copy(surchargeMinEur = 1.0f, surchargeMaxEur = 3.5f)
+        fun v(vararg extra: String) = OfferParser.decide(
+            p("Ešte 5 min.", "Vzdialenosť: 2.0 km", *extra, "Zhoda"), c).verdict
+        assertEquals(OfferParser.Verdict.TAKE, v("3,05 € navyše (odhad pred SF)",
+            "\$0,80 € navyše je súčasťou prioritného vyzdvihnutia"))
+        assertEquals(OfferParser.Verdict.SKIP, v("3,96 € navyše (odhad pred SF)"))
+        assertEquals(OfferParser.Verdict.SKIP, v("0,50 € navyše (odhad pred SF)"))
+        assertEquals(OfferParser.Verdict.SKIP, v())            // bez priplatku = 0 €
+        assertEquals(OfferParser.Verdict.WAIT, v("€ navyše (odhad pred SF)"))  // suma neprecitana
+    }
+
+    @Test
+    fun bezFiltraPriplatkuNeprecitanaSumaNevadi() {
+        val o = p("Ešte 5 min.", "Vzdialenosť: 2.0 km", "€ navyše", "Zhoda")
+        assertEquals(OfferParser.Verdict.TAKE, OfferParser.decide(o, all).verdict)
+    }
+
+    @Test
+    fun hlasSPriplatkom() {
+        val o = p("Ešte 13 min.", "Vzdialenosť: 2.5 km", "3,05 € navyše (odhad pred SF)", "Zhoda")
+        assertEquals("Ber. 2 celá 5 kilometra. karta. príplatok 3,05 eura.",
+            OfferParser.speech(o, OfferParser.decide(o, all), true))
+    }
+
+    @Test
     fun hlas() {
         val o = p("Ešte 11 min.", "Platba v hotovosti", "Vzdialenosť: 6.0 km", "Zhoda")
         val c = all.copy(pickupMaxKm = 5f)
