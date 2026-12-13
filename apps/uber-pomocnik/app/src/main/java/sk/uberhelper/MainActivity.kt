@@ -25,6 +25,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logView: TextView
     private lateinit var odLabel: TextView
     private lateinit var doLabel: TextView
+    private lateinit var sOdLabel: TextView
+    private lateinit var sDoLabel: TextView
     private lateinit var testIn: EditText
     private lateinit var testOut: TextView
     private var cfg = Config()
@@ -87,6 +89,23 @@ class MainActivity : AppCompatActivity() {
             valueFrom = 0f; valueTo = 30f; stepSize = 0.5f
             value = cfg.pickupMaxKm.coerceIn(0f, 30f)
             addOnChangeListener { _, v, _ -> save(cfg.copy(pickupMaxKm = Prefs.half(v))) }
+        })
+
+        title("PRÍPLATOK (€ NAVYŠE)")
+        sOdLabel = TextView(this); add(sOdLabel)
+        add(Slider(this).apply {
+            valueFrom = 0f; valueTo = 20f; stepSize = 0.5f
+            value = cfg.surchargeMinEur.coerceIn(0f, 20f)
+            addOnChangeListener { _, v, _ -> save(cfg.copy(surchargeMinEur = Prefs.half(v))) }
+        })
+        sDoLabel = TextView(this); add(sDoLabel)
+        add(Slider(this).apply {
+            valueFrom = 0f; valueTo = 20f; stepSize = 0.5f
+            value = cfg.surchargeMaxEur.coerceIn(0f, 20f)
+            addOnChangeListener { _, v, _ -> save(cfg.copy(surchargeMaxEur = Prefs.half(v))) }
+        })
+        add(TextView(this).apply {
+            text = "Ponuka bez riadku „€ navyše“ má príplatok 0 €."; textSize = 12f
         })
 
         title("HLAS A PREKRYTIE")
@@ -155,6 +174,8 @@ class MainActivity : AppCompatActivity() {
     private fun labels() {
         odLabel.text = "Od: " + if (cfg.pickupMinKm > 0f) OfferParser.kmTxt(cfg.pickupMinKm.toDouble()) else "bez limitu"
         doLabel.text = "Do: " + if (cfg.pickupMaxKm > 0f) OfferParser.kmTxt(cfg.pickupMaxKm.toDouble()) else "bez limitu"
+        sOdLabel.text = "Od: " + if (cfg.surchargeMinEur > 0f) OfferParser.eurTxt(cfg.surchargeMinEur.toDouble()) else "bez limitu"
+        sDoLabel.text = "Do: " + if (cfg.surchargeMaxEur > 0f) OfferParser.eurTxt(cfg.surchargeMaxEur.toDouble()) else "bez limitu"
     }
 
     private fun evaluate() {
@@ -164,6 +185,7 @@ class MainActivity : AppCompatActivity() {
             append("ponuka   : ").append(if (o.isOffer) "áno" else "nie").append('\n')
             append("dojazd   : ").append(o.pickupKm?.let { OfferParser.kmTxt(it) } ?: "?").append('\n')
             append("platba   : ").append(if (o.cash) "hotovosť" else "karta").append('\n')
+            append("príplatok: ").append(o.surcharge?.let { OfferParser.eurTxt(it) } ?: "?").append('\n')
             append("tlačidlo : ").append(o.button ?: "?").append('\n')
             append("-----\n").append(d.verdict.name).append(" – ").append(d.reason).append('\n')
             if (d.verdict == OfferParser.Verdict.TAKE || d.verdict == OfferParser.Verdict.SKIP)
